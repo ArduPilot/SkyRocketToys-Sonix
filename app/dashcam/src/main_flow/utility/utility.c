@@ -49,6 +49,9 @@
 //#include "online_fw_upgrade.h"
 #include "user_param.h"
 #include "main_flow.h"
+#if CONFIG_MAVLINK_WIFI
+#include "../ArduPilot/mavlink_ftp_lock.h"
+#endif
 #include "watch_task.h"
 #include "rec_seed.h"
 #include "utility.h"
@@ -121,10 +124,16 @@ static void start_access_sdcard_fun(void)
 #ifndef CONFIG_APP_DRONE
 	mf_audio_set_record_cb(recordaudio);
 #endif
+#if CONFIG_MAVLINK_WIFI
+	mavlink_ftp_resume();
+#endif
 }
 
 static void close_access_sdcard_fun(void)
 {
+#if CONFIG_MAVLINK_WIFI
+	mavlink_ftp_pause();
+#endif
 	//mf_video_set_record_cb(NULL);   //where is  frame disable ,  record cannot recevie i-fame , and record_start can not OK,sometimes
 	//mf_audio_set_record_cb(NULL);
 #ifndef CONFIG_APP_DRONE

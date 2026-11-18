@@ -47,6 +47,9 @@ int mf_snapshot_get_isfull(void);
 int mf_snapshot_get_queue_num(void);
 void mf_snapshot_get_results(unsigned int *saved, unsigned int *failed, unsigned int *pending);
 int del_snapshot_file(char *fn);
+// the picture and thumbnail being saved, or NULL; only valid with the
+// MAVLink FTP card lock held
+void mf_snapshot_saving(const char *names[2]);
 
 int mf_thumbnail_init(void);
 int mf_thumbnail_uninit(void);
