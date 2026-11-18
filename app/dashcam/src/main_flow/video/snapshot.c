@@ -24,6 +24,14 @@
 #include "rec_seed.h"
 #include <generated/snx_sdk_conf.h>
 #include <libmid_nvram/snx_mid_nvram.h>
+#if CONFIG_MAVLINK_WIFI
+#include "../ArduPilot/mavlink_ftp_lock.h"
+#else
+#include <stdbool.h>
+static inline bool mavlink_ftp_card_lock(void) { return false; }
+static inline void mavlink_ftp_card_unlock(bool locked) { (void)locked; }
+static inline bool mavlink_ftp_file_open(const char *name) { (void)name; return false; }
+#endif
 
 #define PIC_PRINT(level, fmt, args...) print_q(level, "[snapshot]%s: "fmt, __func__,##args)
 
@@ -52,6 +60,72 @@ static int thumbnail_ongoing = 0;		/**<  record picture is on processing or not 
 //static int thumbnail_is_full = 0;		/**<  space for saving picture is full or not*/
 
 long long snapshot_free_space = 0;		/**<  remaind space for picture(byte unit)*/
+
+/*
+  the picture and thumbnail being saved, for MAVLink FTP to leave
+  alone.  Set and cleared, with the file opened and closed, under its
+  card lock, so FTP can't find one not in use and change it while
+  it's open.  Nor is one saved over a file FTP has open.  in_lock is
+  set while the save task may hold the lock: a task deleted holding
+  it would leave it held for good, so the task isn't deleted then
+ */
+struct saving {
+	const char *name;
+	volatile int in_lock;
+};
+static struct saving saving_pic, saving_thumbnail;
+
+void mf_snapshot_saving(const char *names[2])
+{
+	names[0] = saving_pic.name;
+	names[1] = saving_thumbnail.name;
+}
+
+static FRESULT open_to_save(FIL *fp, const char *name, struct saving *saving)
+{
+	saving->in_lock = 1;
+	const bool locked = mavlink_ftp_card_lock();
+	// not over a file FTP has open: its handle would be written back
+	const FRESULT ret = mavlink_ftp_file_open(name) ? FR_LOCKED :
+		f_open(fp, name, FA_WRITE | FA_CREATE_ALWAYS);
+	if (ret == FR_OK) {
+		saving->name = name;
+	}
+	mavlink_ftp_card_unlock(locked);
+	saving->in_lock = 0;
+	return ret;
+}
+
+static FRESULT close_saved(FIL *fp, struct saving *saving)
+{
+	saving->in_lock = 1;
+	const bool locked = mavlink_ftp_card_lock();
+	const FRESULT ret = f_close(fp);
+	saving->name = NULL;
+	mavlink_ftp_card_unlock(locked);
+	saving->in_lock = 0;
+	return ret;
+}
+
+/*
+  delete a save task, once it isn't where it may hold the card lock.
+  A file it had open is left open, and nothing will write it back,
+  so FTP needn't leave it alone any longer
+ */
+static void delete_save_task(xTaskHandle task, struct saving *saving)
+{
+	for (;;) {
+		taskENTER_CRITICAL();
+		if (!saving->in_lock) {
+			vTaskDelete(task);
+			saving->name = NULL;
+			taskEXIT_CRITICAL();
+			return;
+		}
+		taskEXIT_CRITICAL();
+		vTaskDelay(1);
+	}
+}
 
 /*
   pictures saved, and pictures given to us that weren't, so that
@@ -289,7 +363,7 @@ int mf_snapshot_uninit(void)
 	
 	snapshot_start = 0;
 	mf_video_set_snapshot_cb(NULL);
-	vTaskDelete(snapshot_info.task_save_pic);
+	delete_save_task(snapshot_info.task_save_pic, &saving_pic);
 	vQueueDelete(snapshot_info.queue_pic);
 	// pictures still waiting to be written never will be
 	taskENTER_CRITICAL();
@@ -316,7 +390,7 @@ int mf_thumbnail_uninit(void)
 	
 	thumbnail_start = 0;
 	mf_video_set_thumbnail_cb(NULL);
-	vTaskDelete(thumbnail_info.task_save_pic);
+	delete_save_task(thumbnail_info.task_save_pic, &saving_thumbnail);
 	vQueueDelete(thumbnail_info.queue_pic);
 
 	return pdPASS;
@@ -381,7 +455,7 @@ static void task_save_pic(void *pvParameters)
 					snapshot_ongoing = 1;
 					//get_filepath(pic_path, sizeof(pic_path));
 					PIC_PRINT(SYS_DBG, "save pic path = %s\n", pic_info.picname);
-					if ((ret = f_open(&pic_file, pic_info.picname, FA_WRITE | FA_CREATE_ALWAYS)) != FR_OK) {
+					if ((ret = open_to_save(&pic_file, pic_info.picname, &saving_pic)) != FR_OK) {
 						PIC_PRINT(SYS_ERR, "open file fail(ret = %d)\n", ret);
 						snapshot_ongoing = 0;
 						SNAPSHOT_COUNT(snapshot_failed_count);
@@ -396,6 +470,8 @@ static void task_save_pic(void *pvParameters)
 
 					if ((ret = f_write(&pic_file, pic_info.addr, pic_info.size, &uiWritedSize)) != FR_OK) {
 						PIC_PRINT(SYS_ERR, "write file fail(ret = %d)\n", ret);
+						// closed before its name is freed
+						close_saved(&pic_file, &saving_pic);
 						snapshot_ongoing = 0;
 						SNAPSHOT_COUNT(snapshot_failed_count);
 						if(pic_info.dev==REC_DEV_USBH)
@@ -404,13 +480,12 @@ static void task_save_pic(void *pvParameters)
 							vPortFree(pic_info.addr);
 
 						vPortFree(pic_info.picname);
-						f_close(&pic_file);
 						continue;
 					}
 
 					// a short write, or a failed close, leaves an incomplete file
 					const int written = (uiWritedSize == pic_info.size);
-					if ((ret = f_close(&pic_file)) != FR_OK || !written) {
+					if ((ret = close_saved(&pic_file, &saving_pic)) != FR_OK || !written) {
 						PIC_PRINT(SYS_ERR, "picture not saved (close ret = %d, wrote %u of %u)\n",
 						          ret, uiWritedSize, pic_info.size);
 					}
@@ -483,7 +558,7 @@ static void task_save_thumbnail(void *pvParameters)
 //			PIC_PRINT(SYS_DBG, "thumbnail size = %x\n", pic_info.size);
 			thumbnail_ongoing = 1;
 			PIC_PRINT(SYS_DBG, "save %s\n", pic_info.picname);
-			if ((ret = f_open(&pic_file, pic_info.picname, FA_WRITE | FA_CREATE_ALWAYS)) != FR_OK) {
+			if ((ret = open_to_save(&pic_file, pic_info.picname, &saving_thumbnail)) != FR_OK) {
 				PIC_PRINT(SYS_ERR, "open file fail(ret = %d)\n", ret);
 				thumbnail_ongoing = 0;
 				goto end;
@@ -492,11 +567,11 @@ static void task_save_thumbnail(void *pvParameters)
 			if ((ret = f_write(&pic_file, pic_info.addr, pic_info.size, &uiWritedSize)) != FR_OK) {
 				PIC_PRINT(SYS_ERR, "write file fail(ret = %d)\n", ret);
 				thumbnail_ongoing = 0;
-				f_close(&pic_file);
+				close_saved(&pic_file, &saving_thumbnail);
 				goto end;
 			}
 
-			f_close(&pic_file);
+			close_saved(&pic_file, &saving_thumbnail);
 //			PIC_PRINT(SYS_DBG, "write thumbnail success\n");
 			rec_thumbnail_add(rec_recordtype_get(pic_info.type), pic_info.picname);
 			thumbnail_ongoing = 0;
